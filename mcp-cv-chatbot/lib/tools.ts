@@ -1,95 +1,100 @@
 // lib/tools.ts
-
 import { PDFLoader } from '@langchain/community/document_loaders/fs/pdf';
 import { RecursiveCharacterTextSplitter } from 'langchain/text_splitter';
-import { OllamaEmbeddings } from '@langchain/ollama';
+import { OllamaEmbeddings, ChatOllama } from '@langchain/ollama';
 import { MemoryVectorStore } from 'langchain/vectorstores/memory';
 import nodemailer from 'nodemailer';
-import { ChatOllama } from '@langchain/ollama';
 import { ChatPromptTemplate } from '@langchain/core/prompts';
 import { RunnablePassthrough, RunnableSequence } from '@langchain/core/runnables';
 import { StringOutputParser } from '@langchain/core/output_parsers';
-import { z } from 'zod';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 
-// RAG tool logic (same as before)
 let vectorStore: MemoryVectorStore | null = null;
+let cvIndexed = false;
+let embeddingsError: string | null = null;
+
+const CV_PATH = process.env.CV_PATH
+  ? path.resolve(process.env.CV_PATH)
+  : path.resolve(process.cwd(), 'data', 'my-cv.pdf');
+
+const EMBEDDINGS_MODEL = process.env.EMBEDDINGS_MODEL || 'nomic-embed-text';
+
+async function fileExists(p: string) {
+  try { await fs.access(p); return true; } catch { return false; }
+}
 
 async function getVectorStore() {
   if (vectorStore) return vectorStore;
-  
-  const pdfLoader = new PDFLoader('./data/my-cv.pdf');
-  const docs = await pdfLoader.load();
-  const splitter = new RecursiveCharacterTextSplitter({
-    chunkSize: 500,
-    chunkOverlap: 50,
-  });
-  const splitDocs = await splitter.splitDocuments(docs);
-  const embeddings = new OllamaEmbeddings({ model: 'gemma3n', baseUrl: 'http://localhost:11434' });
-  
-  vectorStore = new MemoryVectorStore(embeddings);
-  await vectorStore.addDocuments(splitDocs);
-  
-  return vectorStore;
+
+  try {
+    const embeddings = new OllamaEmbeddings({
+      model: EMBEDDINGS_MODEL,
+      baseUrl: 'http://localhost:11434',
+    });
+
+    // sanity check the model really supports embeddings
+    await embeddings.embedQuery('ping');
+
+    vectorStore = new MemoryVectorStore(embeddings);
+
+    if (await fileExists(CV_PATH)) {
+      const loader = new PDFLoader(CV_PATH);
+      const docs = await loader.load();
+      const splitter = new RecursiveCharacterTextSplitter({ chunkSize: 500, chunkOverlap: 50 });
+      const splitDocs = await splitter.splitDocuments(docs);
+      await vectorStore.addDocuments(splitDocs);
+      cvIndexed = true;
+    } else {
+      cvIndexed = false;
+    }
+
+    return vectorStore;
+  } catch (e: any) {
+    embeddingsError = e?.message || String(e);
+    vectorStore = null;
+    return null;
+  }
 }
 
 export const getCvInfoHandler = async ({ question }: { question: string }) => {
   const store = await getVectorStore();
+
+  if (embeddingsError) {
+    return `Embedding model error: ${embeddingsError}. Set EMBEDDINGS_MODEL to a supported Ollama embedding model (e.g., "nomic-embed-text", "all-minilm:33m", or "mxbai-embed-large") and ensure it’s pulled.`;
+  }
+  if (!store) {
+    return 'Embeddings are unavailable right now. Please check your embedding model and try again.';
+  }
+  if (!cvIndexed) {
+    return `I don’t have a CV loaded yet. Add a PDF at: ${CV_PATH} (or set CV_PATH in .env.local) and ask again.`;
+  }
+
   const retriever = store.asRetriever();
   const promptTemplate = ChatPromptTemplate.fromMessages([
-    ['system', 'You are a chatbot that answers questions about a resume. Use the provided context to answer the user’s question. If you do not know the answer, state that you do not have enough information.'],
+    ['system', 'You are a chatbot that answers questions about a resume. Use the provided context to answer the user’s question. If you do not know the answer, say you do not have enough information.'],
     ['user', 'Context: {context}\nQuestion: {question}'],
   ]);
 
-  const model = new ChatOllama({ model: 'gemma3n' });
+  const model = new ChatOllama({ model: 'gemma3n', baseUrl: 'http://localhost:11434' });
   const outputParser = new StringOutputParser();
 
   const chain = RunnableSequence.from([
-    {
-      context: retriever.pipe(docs => docs.map(doc => doc.pageContent).join('\n')),
-      question: new RunnablePassthrough(),
-    },
+    { context: retriever.pipe((docs: any[]) => docs.map(d => d.pageContent).join('\n')), question: new RunnablePassthrough() },
     promptTemplate,
     model,
     outputParser,
   ]);
-  
-  const result = await chain.invoke(question);
-  return result;
+
+  return await chain.invoke(question);
 };
 
-// Email tool logic
-export const sendEmailHandler = async ({ recipient, subject, body }: { recipient: string, subject: string, body: string }) => {
+// email tool unchanged
+export const sendEmailHandler = async ({ recipient, subject, body }: { recipient: string; subject: string; body: string }) => {
   const transporter = nodemailer.createTransport({
     service: 'gmail',
-    auth: {
-      user: process.env.EMAIL_USER,
-      pass: process.env.EMAIL_PASS,
-    },
+    auth: { user: process.env.EMAIL_USER, pass: process.env.EMAIL_PASS },
   });
-
-  const mailOptions = {
-    from: process.env.EMAIL_USER,
-    to: recipient,
-    subject: subject,
-    html: body,
-  };
-
-  try {
-    await transporter.sendMail(mailOptions);
-    return  'Email sent successfully.';
-  } catch (error) {
-    console.error('Failed to send email:', error);
-    throw new Error(`Failed to send email: ${error instanceof Error ? error.message : String(error)}`);
-  }
-};
-
-// Schemas for input validation (recommended by MCP)
-export const getCvInfoInputSchema = {
-  question: z.string().describe('The question to ask about the CV.'),
-};
-
-export const sendEmailInputSchema = {
-  recipient: z.string().email().describe('The email address of the recipient.'),
-  subject: z.string().describe('The subject line of the email.'),
-  body: z.string().describe('The body of the email.'),
+  await transporter.sendMail({ from: process.env.EMAIL_USER, to: recipient, subject, html: body });
+  return 'Email sent successfully.';
 };

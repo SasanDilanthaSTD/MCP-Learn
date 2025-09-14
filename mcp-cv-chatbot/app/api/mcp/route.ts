@@ -1,137 +1,120 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import {
-  getCvInfoHandler,
-  getCvInfoInputSchema,
-  sendEmailHandler,
-  sendEmailInputSchema
-} from '@/lib/tools';
+// app/api/mcp/route.ts
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 
-const server = new McpServer({
-  name: 'cv-chatbot-server',
-  version: '1.0.0',
+import { NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
+import { getCvInfoHandler, sendEmailHandler } from "@/lib/tools";
+
+// --- JSON Schemas to publish via tools/list (MCP expects JSON Schema) ---
+const getCvInfoJsonSchema = {
+  type: "object",
+  properties: {
+    question: { type: "string", description: "The question to ask about the CV." },
+  },
+  required: ["question"],
+  additionalProperties: false,
+} as const;
+
+const sendEmailJsonSchema = {
+  type: "object",
+  properties: {
+    recipient: { type: "string", format: "email", description: "Recipient email address." },
+    subject: { type: "string", description: "Subject line." },
+    body: { type: "string", description: "HTML body." },
+  },
+  required: ["recipient", "subject", "body"],
+  additionalProperties: false,
+} as const;
+
+// --- Zod for server-side validation on callTool ---
+const GetCvInfoZ = z.object({ question: z.string() });
+const SendEmailZ = z.object({
+  recipient: z.string().email(),
+  subject: z.string(),
+  body: z.string(),
 });
 
-// Register tools
-server.registerTool(
-  'get-cv-info',
+// Tools list we’ll return for tools/list
+const TOOLS = [
   {
-    title: 'Get CV Information',
-    description: 'A tool that answers questions about the resume.',
-    inputSchema: getCvInfoInputSchema,
+    name: "get-cv-info",
+    description: "Answer questions about the resume.",
+    inputSchema: getCvInfoJsonSchema,
   },
-  async ({ question }: { question: string }) => {
-    console.log('get-cv-info tool called with question:', question);
-    const answer = await getCvInfoHandler({ question });
-    return {
-      content: [{ type: 'text', text: answer }]
-    };
-  }
-);
-
-server.registerTool(
-  'send-email',
   {
-    title: 'Send Email',
-    description: 'A tool to send an email notification.',
-    inputSchema: sendEmailInputSchema,
+    name: "send-email",
+    description: "Send an email notification.",
+    inputSchema: sendEmailJsonSchema,
   },
-  async ({ recipient, subject, body }: { recipient: string; subject: string; body: string }) => {
-    console.log('send-email tool called with recipient:', recipient);
-    const result = await sendEmailHandler({ recipient, subject, body });
-    return {
-      content: [{ type: 'text', text: result }]
-    };
-  }
-);
+];
 
-export async function GET(req: NextRequest) {
-  // Check if the request is for SSE
-  if (req.headers.get('accept')?.includes('text/event-stream')) {
-    const headers = {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache',
-      'Connection': 'keep-alive',
-    };
+function rpcOk(id: unknown, result: unknown) {
+  return NextResponse.json({ jsonrpc: "2.0", id, result });
+}
 
-    const stream = new ReadableStream({
-      start(controller) {
-        // Send initial SSE event
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ status: 'connected', tools: ['get-cv-info', 'send-email'] })}\n\n`));
+function rpcErr(id: unknown, code: number, message: string) {
+  return NextResponse.json({ jsonrpc: "2.0", id, error: { code, message } });
+}
 
-        // Keep the connection alive
-        const keepAlive = setInterval(() => {
-          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ event: 'keep-alive' })}\n\n`));
-        }, 15000);
-
-        // Clean up on close
-        req.signal.addEventListener('abort', () => {
-          clearInterval(keepAlive);
-          controller.close();
-        });
-      },
-    });
-
-    return new NextResponse(stream, { headers });
-  }
-
-  // Fallback for non-SSE GET requests
-  return NextResponse.json({ status: 'MCP server running', tools: ['get-cv-info', 'send-email'] });
+export async function GET() {
+  // Handy ping to confirm the route exists
+  return NextResponse.json({
+    status: "MCP HTTP endpoint",
+    howToUse: "POST JSON-RPC to this URL with methods: tools/list, callTool",
+  });
 }
 
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
-    console.log('MCP POST request received:', body);
+    const { id, method, params } = body ?? {};
 
-    const { method, params, id, jsonrpc } = body;
+    // Minimal JSON-RPC validation
+    if (!method) return rpcErr(null, -32600, "Invalid Request");
 
-    if (method === 'initialize') {
-      return NextResponse.json({
-        jsonrpc: '2.0',
-        id,
-        result: {
-          protocolVersion: params.protocolVersion || '2025-06-18',
-          serverInfo: { name: 'cv-chatbot-server', version: '1.0.0' },
-          capabilities: {},
-        },
-      });
-    } else if (method === 'notifications/initialized') {
-      // Notifications don't require a response in JSON-RPC 2.0
-      return new NextResponse(null, { status: 204 }); // No Content
-    } else if (method === 'tools/list' || method === 'listTools') {
-      const tools = [
-        {
-          name: 'get-cv-info',
-          description: 'A tool that answers questions about the resume.',
-          inputSchema: getCvInfoInputSchema,
-        },
-        {
-          name: 'send-email',
-          description: 'A tool to send an email notification.',
-          inputSchema: sendEmailInputSchema,
-        },
-      ];
-      return NextResponse.json({ jsonrpc: '2.0', id, result: { tools } });
-    } else if (method === 'callTool') {
-      const { name, arguments: args } = params;
-      if (name === 'get-cv-info') {
-        const result = await getCvInfoHandler({ question: args.question });
-        return NextResponse.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: result }] } });
-      } else if (name === 'send-email') {
-        const result = await sendEmailHandler(args);
-        return NextResponse.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: result }] } });
-      } else {
-        return NextResponse.json({ jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown tool: ${name}` } }, { status: 400 });
-      }
-    } else {
-      return NextResponse.json({ jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown method: ${method}` } }, { status: 400 });
+    if (method === "tools/list") {
+      return rpcOk(id, { tools: TOOLS });
     }
-  } catch (error) {
-    console.error('Error in MCP POST handler:', error);
-    const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-    return NextResponse.json({ jsonrpc: '2.0', id: 0, error: { code: -32000, message: `Failed to process MCP request: ${errorMessage}` } }, { status: 500 });
+
+    if (method === "callTool") {
+      const name = params?.name as string | undefined;
+      const args = params?.arguments as unknown;
+
+      if (!name) return rpcErr(id, -32602, "Missing tool name");
+      if (name === "get-cv-info") {
+        const parsed = GetCvInfoZ.safeParse(args);
+        if (!parsed.success) return rpcErr(id, -32602, "Invalid params for get-cv-info");
+        const text = await getCvInfoHandler({ question: parsed.data.question });
+        return rpcOk(id, { content: [{ type: "text", text }] });
+      }
+      if (name === "send-email") {
+        const parsed = SendEmailZ.safeParse(args);
+        if (!parsed.success) return rpcErr(id, -32602, "Invalid params for send-email");
+        const text = await sendEmailHandler(parsed.data);
+        return rpcOk(id, { content: [{ type: "text", text }] });
+      }
+      return rpcErr(id, -32601, `Unknown tool: ${name}`);
+    }
+
+    // Optional MCP methods (no-ops)
+    if (method === "initialize") {
+      return rpcOk(id, {
+        protocolVersion: "2025-06-18",
+        serverInfo: { name: "cv-chatbot-http", version: "1.0.0" },
+        capabilities: {},
+      });
+    }
+    if (method === "notifications/initialized") {
+      return new NextResponse(null, { status: 204 });
+    }
+
+    return rpcErr(id, -32601, `Unknown method: ${method}`);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Unknown error";
+    return NextResponse.json(
+      { jsonrpc: "2.0", id: null, error: { code: -32000, message: `Server error: ${msg}` } },
+      { status: 500 }
+    );
   }
 }
-
-const encoder = new TextEncoder();
