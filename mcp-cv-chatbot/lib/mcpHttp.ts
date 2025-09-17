@@ -10,6 +10,10 @@ const BASE_HEADERS: Record<string, string> = {
   "Mcp-Client-Version": "1.0.0",
 };
 
+let sessionId: string | null = null;
+let ready = false;
+let inflightInit: Promise<void> | null = null;
+
 async function post(body: unknown, extra?: Record<string, string>) {
   const res = await fetch(MCP_URL, {
     method: "POST",
@@ -17,49 +21,44 @@ async function post(body: unknown, extra?: Record<string, string>) {
     body: JSON.stringify(body),
   });
 
+  // capture session id if provided
   const sid =
     res.headers.get("Mcp-Session-Id") ||
     res.headers.get("mcp-session-id") ||
     undefined;
+  if (sid) sessionId = sid;
 
-  // Notifications may return 202/204 with empty body – that's OK.
+  // notifications may be 202/204 with empty body
   if (!res.ok && res.status !== 202 && res.status !== 204) {
     const txt = await res.text().catch(() => "");
     throw new Error(`MCP HTTP ${res.status}${txt ? `: ${txt}` : ""}`);
   }
 
-  const contentType = (res.headers.get("content-type") || "").toLowerCase();
+  const ct = (res.headers.get("content-type") || "").toLowerCase();
   const shouldHaveBody =
-    res.status !== 202 &&
-    res.status !== 204 &&
-    !contentType.startsWith("text/event-stream");
+    res.status !== 202 && res.status !== 204 && !ct.startsWith("text/event-stream");
 
-  if (!shouldHaveBody) {
-    return { result: null, sessionId: sid };
-  }
+  if (!shouldHaveBody) return { result: null as any, sessionId };
 
   const text = await res.text().catch(() => "");
-  if (!text || !text.trim()) {
-    return { result: null, sessionId: sid };
-  }
+  if (!text.trim()) return { result: null as any, sessionId };
 
   let json: any;
   try {
     json = JSON.parse(text);
   } catch {
-    throw new Error(`MCP HTTP: invalid JSON response: ${text.slice(0, 200)}`);
+    throw new Error(`MCP HTTP: invalid JSON: ${text.slice(0, 200)}`);
   }
 
   if (json?.error) {
     const { code, message } = json.error;
     throw new Error(`MCP error ${code}: ${message}`);
   }
-  return { result: json.result, sessionId: sid };
+  return { result: json.result, sessionId };
 }
 
-// Full Streamable-HTTP lifecycle per request (init -> initialized -> call)
-async function streamableRpc(method: string, params?: any) {
-  // 1) initialize
+async function initializeOnce() {
+  // 1) initialize (no session header)
   const init = await post({
     jsonrpc: "2.0",
     id: nextId++,
@@ -70,33 +69,61 @@ async function streamableRpc(method: string, params?: any) {
       capabilities: {},
     },
   });
-
-  const sessionId = init.sessionId;
   const withSid = sessionId ? { "Mcp-Session-Id": sessionId } : undefined;
 
-  // 2) notifications/initialized (notification; may be 202/204)
-  await post(
-    { jsonrpc: "2.0", method: "notifications/initialized", params: {} },
-    withSid
-  );
+  // 2) notifications/initialized (notification → may return 202/204)
+  await post({ jsonrpc: "2.0", method: "notifications/initialized", params: {} }, withSid);
 
-  // 3) actual request
-  const call = await post(
-    { jsonrpc: "2.0", id: nextId++, method, params },
-    withSid
-  );
-  return call.result;
+  ready = true;
+}
+
+async function ensureReady() {
+  if (ready && sessionId) return;
+  if (inflightInit) return inflightInit;
+  inflightInit = initializeOnce().finally(() => (inflightInit = null));
+  return inflightInit;
+}
+
+async function rpc(method: string, params?: any) {
+  await ensureReady();
+
+  const headers = sessionId ? { "Mcp-Session-Id": sessionId } : undefined;
+
+  try {
+    const r = await post({ jsonrpc: "2.0", id: nextId++, method, params }, headers);
+    return r.result;
+  } catch (err: any) {
+    // Auto-recover on common session/state errors
+    const msg = String(err?.message || err);
+    const needsReset =
+      msg.includes("Server not initialized") ||
+      msg.includes("Unknown session") ||
+      msg.includes("already initialized") ||
+      msg.includes("Invalid Request");
+
+    if (needsReset) {
+      sessionId = null;
+      ready = false;
+      await ensureReady();
+      const r2 = await post(
+        { jsonrpc: "2.0", id: nextId++, method, params },
+        sessionId ? { "Mcp-Session-Id": sessionId } : undefined
+      );
+      return r2.result;
+    }
+    throw err;
+  }
 }
 
 export type MCPToolMeta = { name: string; description?: string; inputSchema?: unknown };
 
 export async function mcpListTools(): Promise<MCPToolMeta[]> {
-  const result = await streamableRpc("tools/list");
+  const result = await rpc("tools/list");
   return result?.tools ?? [];
 }
 
 export async function mcpCallTool(name: string, args: any) {
-  // IMPORTANT: spec method name is "tools/call"
-  const result = await streamableRpc("tools/call", { name, arguments: args });
+  // NOTE: spec method name is tools/call (not callTool)
+  const result = await rpc("tools/call", { name, arguments: args });
   return result; // { content: [...] }
 }
