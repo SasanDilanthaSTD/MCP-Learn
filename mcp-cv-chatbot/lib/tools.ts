@@ -1,4 +1,3 @@
-// lib/tools.ts
 import { PDFLoader } from '@langchain/community/document_loaders/fs/pdf';
 import { RecursiveCharacterTextSplitter } from 'langchain/text_splitter';
 import { OllamaEmbeddings, ChatOllama } from '@langchain/ollama';
@@ -28,12 +27,7 @@ async function getVectorStore() {
   if (vectorStore) return vectorStore;
 
   try {
-    const embeddings = new OllamaEmbeddings({
-      model: EMBEDDINGS_MODEL,
-      baseUrl: 'http://localhost:11434',
-    });
-
-    // sanity check the model really supports embeddings
+    const embeddings = new OllamaEmbeddings({ model: EMBEDDINGS_MODEL, baseUrl: 'http://localhost:11434' });
     await embeddings.embedQuery('ping');
 
     vectorStore = new MemoryVectorStore(embeddings);
@@ -48,7 +42,6 @@ async function getVectorStore() {
     } else {
       cvIndexed = false;
     }
-
     return vectorStore;
   } catch (e: any) {
     embeddingsError = e?.message || String(e);
@@ -61,14 +54,10 @@ export const getCvInfoHandler = async ({ question }: { question: string }) => {
   const store = await getVectorStore();
 
   if (embeddingsError) {
-    return `Embedding model error: ${embeddingsError}. Set EMBEDDINGS_MODEL to a supported Ollama embedding model (e.g., "nomic-embed-text", "all-minilm:33m", or "mxbai-embed-large") and ensure it’s pulled.`;
+    return `Embedding model error: ${embeddingsError}. Set EMBEDDINGS_MODEL to an Ollama embedding model (e.g., "nomic-embed-text", "all-minilm:33m", "mxbai-embed-large") and ensure it’s pulled.`;
   }
-  if (!store) {
-    return 'Embeddings are unavailable right now. Please check your embedding model and try again.';
-  }
-  if (!cvIndexed) {
-    return `I don’t have a CV loaded yet. Add a PDF at: ${CV_PATH} (or set CV_PATH in .env.local) and ask again.`;
-  }
+  if (!store) return 'Embeddings unavailable. Please check your embedding model and try again.';
+  if (!cvIndexed) return `I don’t have a CV loaded yet. Add a PDF at: ${CV_PATH} (or set CV_PATH in .env.local) and ask again.`;
 
   const retriever = store.asRetriever();
   const promptTemplate = ChatPromptTemplate.fromMessages([
@@ -89,8 +78,8 @@ export const getCvInfoHandler = async ({ question }: { question: string }) => {
   return await chain.invoke(question);
 };
 
-// email tool unchanged
-export const sendEmailHandler = async ({ recipient, subject, body }: { recipient: string; subject: string; body: string }) => {
+export const sendEmailHandler = async ({ recipient, subject, body }:
+  { recipient: string; subject: string; body: string }) => {
   const transporter = nodemailer.createTransport({
     service: 'gmail',
     auth: { user: process.env.EMAIL_USER, pass: process.env.EMAIL_PASS },
