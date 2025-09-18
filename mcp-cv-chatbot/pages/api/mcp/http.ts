@@ -4,10 +4,10 @@ import { randomUUID } from "node:crypto";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { getMcpServer } from "@/lib/mcpServer";
 
-// IMPORTANT: Let the SDK read the raw request stream
+// Let the SDK read the raw body itself
 export const config = { api: { bodyParser: false } };
 
-// Reuse one transport across requests so its session map persists
+// Reuse one transport so its internal session store persists (CRITICAL)
 let transport: StreamableHTTPServerTransport | null = null;
 let connected = false;
 
@@ -17,30 +17,24 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   try {
     if (req.method !== "POST") {
       res.setHeader("Allow", "POST");
-      res
-        .status(405)
-        .json({ jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed." }, id: null });
+      res.status(405).json({ jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed." }, id: null });
       return;
     }
 
-    // Create transport once (your SDK version requires sessionIdGenerator)
+    // Create transport once; require sessionIdGenerator per SDK types
     if (!transport) {
       transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => randomUUID(),
-        enableJsonResponse: true, // respond as JSON (easier to consume)
+        enableJsonResponse: true, // respond application/json (easier for fetch)
         // enableDnsRebindingProtection: true, // optional; disable on LAN if it bothers you
       });
     }
 
-    // Connect the server once
     const server = getMcpServer();
     if (!connected) {
       await server.connect(transport);
       connected = true;
     }
-
-    // CRITICAL: Let browsers read the new session id header
-    res.setHeader("Access-Control-Expose-Headers", EXPOSE_HEADERS);
 
     // Hand the raw req/res to the SDK transport (do NOT pass req.body)
     await transport.handleRequest(req, res);

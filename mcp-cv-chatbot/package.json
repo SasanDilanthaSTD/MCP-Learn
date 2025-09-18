@@ -9,9 +9,11 @@
     "lint": "eslint"
   },
   "dependencies": {
+    "@huggingface/transformers": "^3.7.3",
     "@langchain/community": "^0.3.55",
     "@langchain/core": "^0.3.75",
     "@langchain/mcp-adapters": "^0.3.1",
+    "@langchain/nomic": "^0.1.0",
     "@langchain/ollama": "^0.2.4",
     "@langchain/openai": "^0.6.11",
     "@modelcontextprotocol/sdk": "^1.18.0",

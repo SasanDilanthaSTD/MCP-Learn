@@ -1,3 +1,4 @@
+// lib/mcpServer.ts
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { getCvInfoHandler, sendEmailHandler } from "@/lib/tools";
@@ -9,7 +10,7 @@ export function getMcpServer() {
 
   const server = new McpServer({ name: "cv-chatbot-server", version: "1.0.0" });
 
-  // RAW Zod shapes (NOT z.object(...))
+  // Zod RAW SHAPES (NOT z.object(...))
   server.registerTool(
     "get-cv-info",
     {
@@ -30,8 +31,8 @@ export function getMcpServer() {
       description: "Send an email notification.",
       inputSchema: {
         recipient: z.string().email().describe("Recipient email address."),
-        subject:   z.string().describe("Subject line."),
-        body:      z.string().describe("HTML body."),
+        subject: z.string().describe("Subject line."),
+        body: z.string().describe("HTML body."),
       },
     },
     async ({ recipient, subject, body }) => {
